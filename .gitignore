@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+.nova_auth_token
+
+# Android local build outputs & machine-specific SDK paths
+android/NOVAAndroid/.gradle/
+android/NOVAAndroid/build/
+android/NOVAAndroid/app/build/
+android/NOVAAndroid/local.properties
+android/NOVAAndroid/.idea/
+*.apk

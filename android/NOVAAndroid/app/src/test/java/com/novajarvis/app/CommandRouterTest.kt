@@ -1,0 +1,41 @@
+package com.novajarvis.app
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CommandRouterTest {
+    @Test
+    fun parsesAllMobileCommandsDirectly() {
+        assertEquals(LocalPhoneCommand.ToggleFlashlight(true), PhoneCommandParser.parse("Turn on flashlight"))
+        assertEquals(LocalPhoneCommand.ToggleFlashlight(false), PhoneCommandParser.parse("Turn off torch"))
+
+        val alarm = PhoneCommandParser.parse("Set an alarm for 6:30 am")
+        assertTrue(alarm is LocalPhoneCommand.SetAlarm)
+        alarm as LocalPhoneCommand.SetAlarm
+        assertEquals(6, alarm.hour)
+        assertEquals(30, alarm.minute)
+
+        val timer = PhoneCommandParser.parse("Set a timer for 5 minutes")
+        assertEquals(LocalPhoneCommand.SetTimer(300, "VASAN Timer"), timer)
+
+        assertEquals(LocalPhoneCommand.PreparePhoneCall("Mom"), PhoneCommandParser.parse("Call Mom"))
+        assertEquals(LocalPhoneCommand.OpenAndroidApp("WhatsApp"), PhoneCommandParser.parse("Open WhatsApp"))
+        assertEquals(LocalPhoneCommand.PhoneBattery, PhoneCommandParser.parse("Phone battery"))
+        assertEquals(LocalPhoneCommand.VolumeControl("up"), PhoneCommandParser.parse("Volume up"))
+        assertEquals(LocalPhoneCommand.NavigateMaps("Chennai"), PhoneCommandParser.parse("Navigate to Chennai"))
+    }
+
+    @Test
+    fun detectsWakeWordAndMathLocally() {
+        assertTrue(WakeWordParser.isWakePhrase("Hey Vasan, what time is it?"))
+        assertEquals("what time is it?", WakeWordParser.stripWakePrefix("Hey Vasan, what time is it?"))
+        assertFalse(WakeWordParser.isWakePhrase("Good morning"))
+
+        assertEquals("1200", MathEvaluator.tryEvaluate("What is 25 * 48"))
+        assertEquals("360", MathEvaluator.tryEvaluate("15% of 2400"))
+        assertNull(PhoneCommandParser.parse("Who is Alan Turing?"))
+    }
+}
