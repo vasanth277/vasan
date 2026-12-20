@@ -11,9 +11,12 @@ Runs **100% locally on your Android phone** with **zero server needed** and an a
 - **Ultra-Fast On-Device AI Brain** (`LocalVasanBrain.kt` + `VasanMemoryDb.kt`):
   - Instant (`<50ms`) responses for time/date, arithmetic/percentage math, saved facts/preferences, tasks & reminders (on-device SQLite `vasan_mobile_memory.db`), and free DuckDuckGo/Wikipedia instant answers when online.
   - Bilingual **English** and **Tamil (தமிழ்)** understanding and speech output.
-- **Fast Wake-Up & Streaming Recognition** (`VoiceManager.kt`):
+- **Owner Voiceprint Lock ("My Voice Only")** (`VoicePrintVerifier.kt` + `sherpa-onnx` + `speaker_model.onnx`):
+  - On-device speaker verification using bundled NeMo SpeakerNet (`speaker_model.onnx`) via `sherpa-onnx-static-link-onnxruntime-2.0.4.aar`.
+  - Enroll 3 short voice samples from the HUD Lock dialog; when enabled, `HEY VASAN` and mic commands respond only to your enrolled voiceprint.
+- **Fast Wake-Up, Reliable Speech Output & Streaming Recognition** (`VoiceManager.kt`):
   - **`HEY VASAN`** wake mode (`EXTRA_PARTIAL_RESULTS = true` with aggressive `450–550ms` silence timeouts) for rapid voice wake-up and immediate response.
-  - Pre-warmed `TextToSpeech` (`1.12f` rate).
+  - Pre-warmed `TextToSpeech` (`1.12f` rate) routed explicitly over `USAGE_MEDIA` / `STREAM_MUSIC`, releasing `SpeechRecognizer` cleanly before speaking, with Google TTS engine & locale fallbacks plus an in-app **Test Voice Out** check.
 - **Full Mobile Controls** (`DeviceActions.kt`):
   - Open any installed Android app (`WhatsApp`, `YouTube`, `Chrome`, `Instagram`, `Maps`, etc.)
   - Flashlight toggle, alarms & timers, phone battery & storage stats

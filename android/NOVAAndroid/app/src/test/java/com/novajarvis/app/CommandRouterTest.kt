@@ -37,5 +37,11 @@ class CommandRouterTest {
         assertEquals("1200", MathEvaluator.tryEvaluate("What is 25 * 48"))
         assertEquals("360", MathEvaluator.tryEvaluate("15% of 2400"))
         assertNull(PhoneCommandParser.parse("Who is Alan Turing?"))
+
+        val a = floatArrayOf(1f, 0f, 0f)
+        val b = floatArrayOf(1f, 0f, 0f)
+        val c = floatArrayOf(0f, 1f, 0f)
+        assertTrue(SpeakerMath.cosineSimilarity(a, b) > 0.99f)
+        assertTrue(SpeakerMath.cosineSimilarity(a, c) < 0.01f)
     }
 }

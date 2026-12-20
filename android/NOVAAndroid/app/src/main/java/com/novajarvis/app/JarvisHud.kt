@@ -29,8 +29,11 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.FlashlightOn
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -345,6 +348,10 @@ fun VasanHudScreen(
     uiState: AssistantUiState,
     audioLevel: Float,
     micGranted: Boolean,
+    voiceEnrolled: Boolean,
+    voiceLockEnabled: Boolean,
+    enrollmentStep: Int,
+    enrollmentStatus: String,
     flashlightOn: Boolean,
     wakeModeEnabled: Boolean,
     selectedLanguage: String,
@@ -359,6 +366,11 @@ fun VasanHudScreen(
     onStopClick: () -> Unit,
     onToggleFlashlight: () -> Unit,
     onToggleWakeMode: () -> Unit,
+    onToggleVoiceLock: () -> Unit,
+    onStartEnrollment: () -> Unit,
+    onTestVoiceMatch: () -> Unit,
+    onTestSpeakerTts: () -> Unit,
+    onClearVoiceprint: () -> Unit,
     onCameraAsk: () -> Unit,
     onLanguageChange: (String) -> Unit,
     onRefreshDrawerData: () -> Unit,
@@ -368,6 +380,7 @@ fun VasanHudScreen(
 ) {
     var showHistory by remember { mutableStateOf(false) }
     var showMemoryTasks by remember { mutableStateOf(false) }
+    var showVoiceLockDialog by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -407,7 +420,14 @@ fun VasanHudScreen(
                 Spacer(Modifier.weight(1f))
                 StatusPill(text = if (micGranted) "MIC" else "NO MIC", ok = micGranted)
                 Spacer(Modifier.width(6.dp))
-                StatusPill(text = "LOCAL AI", ok = true)
+                StatusPill(text = if (voiceLockEnabled) "MY VOICE" else "OPEN", ok = voiceLockEnabled)
+                IconButton(onClick = { showVoiceLockDialog = true }) {
+                    Icon(
+                        if (voiceLockEnabled) Icons.Default.Lock else Icons.Default.LockOpen,
+                        contentDescription = "Voice Lock",
+                        tint = if (voiceLockEnabled) Color(0xFFE879F9) else LavenderBright,
+                    )
+                }
                 IconButton(onClick = {
                     onRefreshDrawerData()
                     showMemoryTasks = true
@@ -672,6 +692,88 @@ fun VasanHudScreen(
                 }
             }
         }
+    }
+
+    if (showVoiceLockDialog) {
+        AlertDialog(
+            onDismissRequest = { showVoiceLockDialog = false },
+            containerColor = MidVioletBg,
+            title = {
+                Text(
+                    "Owner Voiceprint Lock",
+                    color = LavenderBright,
+                    fontWeight = FontWeight.Bold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = if (voiceEnrolled) {
+                            "Voiceprint: ENROLLED (Lock is ${if (voiceLockEnabled) "ON — responds to your voice only" else "OFF"})."
+                        } else {
+                            "Not enrolled yet. Record 3 quick samples of your voice ('Hey Vasan') so VASAN responds ONLY to your voice."
+                        },
+                        color = Color(0xFFFAF5FF),
+                        fontSize = 13.sp,
+                    )
+                    if (enrollmentStep > 0) {
+                        Text(
+                            text = "Recording sample $enrollmentStep of 3 — speak clearly...",
+                            color = OrchidGlow,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                        )
+                    }
+                    if (enrollmentStatus.isNotBlank()) {
+                        Text(text = enrollmentStatus, color = LavenderMain, fontSize = 13.sp)
+                    }
+                    Button(
+                        onClick = onStartEnrollment,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF9333EA)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (voiceEnrolled) "Re-enroll My Voice (3 samples)" else "Enroll My Voice (3 samples)")
+                    }
+                    if (voiceEnrolled) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = onToggleVoiceLock,
+                                border = BorderStroke(1.dp, LavenderMain),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (voiceLockEnabled) "Lock: ON" else "Lock: OFF", color = LavenderBright)
+                            }
+                            OutlinedButton(
+                                onClick = onTestVoiceMatch,
+                                border = BorderStroke(1.dp, OrchidGlow),
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Test Match", color = OrchidGlow)
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = onTestSpeakerTts,
+                            border = BorderStroke(1.dp, LavenderMain),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text("Test Voice Out", color = LavenderBright)
+                        }
+                        if (voiceEnrolled) {
+                            TextButton(onClick = onClearVoiceprint) {
+                                Text("Reset", color = Color(0xFFFB7185))
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showVoiceLockDialog = false }) {
+                    Text("Close", color = LavenderBright)
+                }
+            },
+        )
     }
 }
 

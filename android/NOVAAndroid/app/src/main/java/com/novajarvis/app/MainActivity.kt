@@ -3,16 +3,20 @@ package com.novajarvis.app
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -22,14 +26,19 @@ class MainActivity : ComponentActivity() {
     private lateinit var localBrain: LocalVasanBrain
     private lateinit var deviceActions: DeviceActions
     private lateinit var voiceManager: VoiceManager
+    private lateinit var voiceVerifier: VoicePrintVerifier
 
     private var uiState by mutableStateOf(AssistantUiState.IDLE)
     private var audioLevel by mutableFloatStateOf(0f)
     private var micGranted by mutableStateOf(false)
+    private var voiceEnrolled by mutableStateOf(false)
+    private var voiceLockEnabled by mutableStateOf(false)
+    private var enrollmentStep by mutableIntStateOf(0)
+    private var enrollmentStatus by mutableStateOf("")
     private var flashlightOn by mutableStateOf(false)
     private var wakeModeEnabled by mutableStateOf(false)
     private var selectedLanguage by mutableStateOf("auto")
-    private var heardText by mutableStateOf("Tap the mic or enable HEY VASAN and speak.")
+    private var heardText by mutableStateOf("Tap Lock (top right) to enroll your voice, then say 'Hey Vasan'.")
     private var replyText by mutableStateOf("Hey! I'm Vasan, running 100% locally on your phone.")
     private var latencyMs by mutableStateOf<Long?>(null)
     private var pendingConfirmationText by mutableStateOf<String?>(null)
@@ -39,14 +48,16 @@ class MainActivity : ComponentActivity() {
     private var tasks by mutableStateOf<List<VasanTask>>(emptyList())
     private var savedFacts by mutableStateOf<Map<String, String>>(emptyMap())
 
-    private var awaitingCommandAfterWake = false
+    private var wakeJob: Job? = null
+    private var pendingMicAfterPermission: (() -> Unit)? = null
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         micGranted = granted
         if (granted) {
-            startVoiceCapture()
+            pendingMicAfterPermission?.invoke()
+            pendingMicAfterPermission = null
         } else {
             wakeModeEnabled = false
             uiState = AssistantUiState.ERROR
@@ -70,7 +81,7 @@ class MainActivity : ComponentActivity() {
         if (granted) {
             cameraLauncher.launch(null)
         } else {
-            replyText = "Camera permission is required to scan text and objects."
+            replyText = "Camera permission is required to scan text."
         }
     }
 
@@ -79,6 +90,8 @@ class MainActivity : ComponentActivity() {
         memoryDb = VasanMemoryDb(this)
         localBrain = LocalVasanBrain(memoryDb)
         deviceActions = DeviceActions(this)
+        voiceVerifier = VoicePrintVerifier(this)
+        refreshVoiceLockState()
         refreshDrawerData()
 
         micGranted = ContextCompat.checkSelfPermission(
@@ -89,25 +102,11 @@ class MainActivity : ComponentActivity() {
         voiceManager = VoiceManager(
             context = this,
             onRmsLevel = { lvl -> audioLevel = lvl },
-            onPartialResult = { partial ->
-                heardText = partial
-                // Fast live wake feedback when user speaks "Hey Vasan"
-                if (wakeModeEnabled && !awaitingCommandAfterWake && WakeWordParser.isWakePhrase(partial)) {
-                    val after = WakeWordParser.stripWakePrefix(partial)
-                    if (after.isEmpty()) {
-                        uiState = AssistantUiState.LISTENING
-                    }
-                }
-            },
-            onResult = { spoken -> handleSpokenInput(spoken) },
+            onPartialResult = { partial -> heardText = partial },
+            onResult = { spoken -> handleCommandTranscript(spoken) },
             onError = { err ->
                 if (wakeModeEnabled && pendingConfirmationText == null) {
-                    lifecycleScope.launch {
-                        delay(80)
-                        if (wakeModeEnabled && pendingConfirmationText == null) {
-                            startVoiceCapture()
-                        }
-                    }
+                    startWakeGateLoop()
                 } else {
                     uiState = AssistantUiState.ERROR
                     replyText = err
@@ -122,14 +121,14 @@ class MainActivity : ComponentActivity() {
                     if (pendingConfirmationText == null) {
                         uiState = AssistantUiState.IDLE
                         if (wakeModeEnabled) {
-                            lifecycleScope.launch {
-                                delay(90)
-                                if (wakeModeEnabled && pendingConfirmationText == null) {
-                                    startVoiceCapture()
-                                }
-                            }
+                            startWakeGateLoop()
                         }
                     }
+                }
+            },
+            onTtsStatus = { ok, msg ->
+                if (!ok) {
+                    replyText = msg
                 }
             },
         )
@@ -139,6 +138,10 @@ class MainActivity : ComponentActivity() {
                 uiState = uiState,
                 audioLevel = audioLevel,
                 micGranted = micGranted,
+                voiceEnrolled = voiceEnrolled,
+                voiceLockEnabled = voiceLockEnabled,
+                enrollmentStep = enrollmentStep,
+                enrollmentStatus = enrollmentStatus,
                 flashlightOn = flashlightOn,
                 wakeModeEnabled = wakeModeEnabled,
                 selectedLanguage = selectedLanguage,
@@ -150,31 +153,57 @@ class MainActivity : ComponentActivity() {
                 tasks = tasks,
                 savedFacts = savedFacts,
                 onSpeakClick = {
-                    awaitingCommandAfterWake = true
-                    requestVoiceInput()
+                    ensureMicPermission {
+                        if (voiceLockEnabled) {
+                            verifyThenListen()
+                        } else {
+                            startCommandSpeechRecognizer()
+                        }
+                    }
                 },
                 onStopClick = {
-                    wakeModeEnabled = false
-                    awaitingCommandAfterWake = false
-                    voiceManager.stopListening()
-                    voiceManager.stopSpeaking()
-                    uiState = AssistantUiState.IDLE
+                    stopAllAudio()
                 },
                 onToggleFlashlight = {
                     val (ok, msg) = deviceActions.setFlashlight(!flashlightOn)
                     if (ok) flashlightOn = !flashlightOn
-                    replyText = msg
-                    voiceManager.speak(msg, selectedLanguage)
+                    speakReply(msg, selectedLanguage)
                 },
                 onToggleWakeMode = {
                     wakeModeEnabled = !wakeModeEnabled
-                    awaitingCommandAfterWake = false
                     if (wakeModeEnabled) {
-                        requestVoiceInput()
+                        ensureMicPermission { startWakeGateLoop() }
                     } else {
+                        wakeJob?.cancel()
+                        voiceVerifier.cancelCapture()
                         voiceManager.stopListening()
                         uiState = AssistantUiState.IDLE
                     }
+                },
+                onToggleVoiceLock = {
+                    if (voiceVerifier.isEnrolled()) {
+                        voiceVerifier.setVoiceLockEnabled(!voiceLockEnabled)
+                        refreshVoiceLockState()
+                    }
+                },
+                onStartEnrollment = {
+                    ensureMicPermission { runVoiceEnrollment() }
+                },
+                onTestVoiceMatch = {
+                    ensureMicPermission { runVoiceMatchTest() }
+                },
+                onTestSpeakerTts = {
+                    val msg = if (voiceManager.isMediaVolumeZero()) {
+                        "Your media volume is zero! Turn up media volume."
+                    } else {
+                        "Hey! I'm Vasan, and my voice output is working loud and clear."
+                    }
+                    speakReply(msg, selectedLanguage)
+                },
+                onClearVoiceprint = {
+                    voiceVerifier.clearVoiceprint()
+                    refreshVoiceLockState()
+                    enrollmentStatus = "Voiceprint cleared."
                 },
                 onCameraAsk = { launchCameraForVision() },
                 onLanguageChange = { selectedLanguage = it },
@@ -192,22 +221,176 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshVoiceLockState() {
+        voiceEnrolled = voiceVerifier.isEnrolled()
+        voiceLockEnabled = voiceVerifier.isVoiceLockEnabled()
+    }
+
     private fun refreshDrawerData() {
         historyItems = memoryDb.getRecentMessages(40)
         tasks = memoryDb.listTasks(onlyPending = false)
         savedFacts = memoryDb.getAllFacts()
     }
 
-    private fun requestVoiceInput() {
+    private fun ensureMicPermission(onReady: () -> Unit) {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             micGranted = true
-            startVoiceCapture()
+            onReady()
         } else {
+            pendingMicAfterPermission = onReady
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
     }
 
-    private fun startVoiceCapture() {
+    private fun stopAllAudio() {
+        wakeModeEnabled = false
+        wakeJob?.cancel()
+        voiceVerifier.cancelCapture()
+        voiceManager.stopListening()
+        voiceManager.stopSpeaking()
+        uiState = AssistantUiState.IDLE
+    }
+
+    private fun playReadyChime() {
+        try {
+            val tg = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+            tg.startTone(ToneGenerator.TONE_PROP_BEEP, 110)
+            lifecycleScope.launch {
+                delay(150)
+                tg.release()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun runVoiceEnrollment() {
+        stopAllAudio()
+        lifecycleScope.launch {
+            val samples = mutableListOf<FloatArray>()
+            enrollmentStatus = "Get ready — say 'Hey Vasan' 3 times."
+            for (step in 1..3) {
+                enrollmentStep = step
+                uiState = AssistantUiState.LISTENING
+                enrollmentStatus = "Sample $step/3: Speak 'Hey Vasan' now..."
+                val pcm = voiceVerifier.captureSpeechBurst(
+                    onLevel = { lvl -> audioLevel = lvl },
+                    waitTimeoutMs = 15000L,
+                    speechDurationMs = 1700L,
+                )
+                if (pcm == null) {
+                    enrollmentStep = 0
+                    uiState = AssistantUiState.ERROR
+                    enrollmentStatus = "Did not hear speech on sample $step. Try again."
+                    return@launch
+                }
+                uiState = AssistantUiState.THINKING
+                val ok = voiceVerifier.enrollSample(pcm, samples)
+                if (!ok) {
+                    enrollmentStep = 0
+                    uiState = AssistantUiState.ERROR
+                    enrollmentStatus = "Failed to extract voiceprint. Try again."
+                    return@launch
+                }
+                if (step < 3) delay(350)
+            }
+            enrollmentStep = 0
+            refreshVoiceLockState()
+            uiState = AssistantUiState.IDLE
+            enrollmentStatus = "Voiceprint enrolled! VASAN is now locked to your voice only."
+            speakReply("Got it! I learned your voice. Now I will only respond to you.", selectedLanguage)
+        }
+    }
+
+    private fun runVoiceMatchTest() {
+        stopAllAudio()
+        lifecycleScope.launch {
+            uiState = AssistantUiState.LISTENING
+            enrollmentStatus = "Speak a short sentence now to test your voice..."
+            val pcm = voiceVerifier.captureSpeechBurst(
+                onLevel = { lvl -> audioLevel = lvl },
+                waitTimeoutMs = 10000L,
+                speechDurationMs = 1650L,
+            )
+            if (pcm == null) {
+                uiState = AssistantUiState.IDLE
+                enrollmentStatus = "No speech detected."
+                return@launch
+            }
+            uiState = AssistantUiState.THINKING
+            val res = voiceVerifier.verifySamples(pcm)
+            uiState = AssistantUiState.IDLE
+            enrollmentStatus = res.message
+            speakReply(res.message, selectedLanguage)
+        }
+    }
+
+    private fun verifyThenListen() {
+        wakeJob?.cancel()
+        voiceManager.stopListening()
+        wakeJob = lifecycleScope.launch {
+            uiState = AssistantUiState.LISTENING
+            heardText = "Verifying your voice — say 'Hey Vasan'..."
+            val pcm = voiceVerifier.captureSpeechBurst(
+                onLevel = { lvl -> audioLevel = lvl },
+                waitTimeoutMs = 10000L,
+                speechDurationMs = 1550L,
+            )
+            if (pcm == null) {
+                uiState = AssistantUiState.IDLE
+                heardText = "Didn't hear anyone."
+                return@launch
+            }
+            uiState = AssistantUiState.THINKING
+            val check = voiceVerifier.verifySamples(pcm)
+            if (!check.accepted) {
+                uiState = AssistantUiState.ERROR
+                heardText = "Unauthorized voice"
+                replyText = check.message
+                return@launch
+            }
+            playReadyChime()
+            delay(160)
+            heardText = "${check.message} Listening for your command..."
+            startCommandSpeechRecognizer()
+        }
+    }
+
+    private fun startWakeGateLoop() {
+        wakeJob?.cancel()
+        wakeJob = lifecycleScope.launch {
+            while (wakeModeEnabled) {
+                if (voiceLockEnabled) {
+                    uiState = AssistantUiState.LISTENING
+                    heardText = "Waiting for YOUR voice ('Hey Vasan')..."
+                    val pcm = voiceVerifier.captureSpeechBurst(
+                        onLevel = { lvl -> audioLevel = lvl },
+                        waitTimeoutMs = 30000L,
+                        speechDurationMs = 1550L,
+                    )
+                    if (!wakeModeEnabled) break
+                    if (pcm == null) continue
+
+                    uiState = AssistantUiState.THINKING
+                    val check = voiceVerifier.verifySamples(pcm)
+                    if (!check.accepted) {
+                        heardText = "Ignored non-owner voice (${(check.similarity * 100).toInt()}%)"
+                        delay(150)
+                        continue
+                    }
+                    playReadyChime()
+                    delay(160)
+                    heardText = "${check.message} Say your command..."
+                    startCommandSpeechRecognizer()
+                    break
+                } else {
+                    startCommandSpeechRecognizer()
+                    break
+                }
+            }
+        }
+    }
+
+    private fun startCommandSpeechRecognizer() {
         uiState = AssistantUiState.LISTENING
         voiceManager.startListening(selectedLanguage)
     }
@@ -220,37 +403,29 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleSpokenInput(rawSpoken: String) {
+    private fun handleCommandTranscript(rawSpoken: String) {
         val t0 = System.currentTimeMillis()
         heardText = rawSpoken
 
-        // In continuous HEY VASAN wake mode, check wake phrase unless user already woke VASAN
-        if (wakeModeEnabled && !awaitingCommandAfterWake) {
+        if (wakeModeEnabled && !voiceLockEnabled) {
             if (!WakeWordParser.isWakePhrase(rawSpoken)) {
-                lifecycleScope.launch {
-                    delay(80)
-                    if (wakeModeEnabled) startVoiceCapture()
-                }
+                startWakeGateLoop()
                 return
             }
             val inlineCommand = WakeWordParser.stripWakePrefix(rawSpoken)
             if (inlineCommand.isEmpty()) {
-                awaitingCommandAfterWake = true
-                replyText = "Yeah, I'm listening!"
-                voiceManager.speak(replyText, selectedLanguage)
+                speakReply("Yeah, I'm listening!", selectedLanguage)
                 return
             }
             executeMobileCommandOrBrain(inlineCommand, t0)
             return
         }
 
-        awaitingCommandAfterWake = false
         val cleaned = WakeWordParser.stripWakePrefix(rawSpoken).ifEmpty { rawSpoken.trim() }
         executeMobileCommandOrBrain(cleaned, t0)
     }
 
     private fun executeMobileCommandOrBrain(spoken: String, startedAtMs: Long) {
-        // Handle voice confirmation if a call/SMS is awaiting user approval
         val low = spoken.lowercase().trimEnd('.', '!', '?')
         if (pendingConfirmationText != null && low in setOf("yes", "confirm", "ok", "okay", "do it", "proceed", "ஆம்", "சரி")) {
             resolvePendingConfirmation(true)
@@ -321,9 +496,8 @@ class MainActivity : ComponentActivity() {
                 pendingSmsTarget = null
                 pendingConfirmationText = "Confirm phone call to '${cmd.target}'?"
                 uiState = AssistantUiState.APPROVAL
-                replyText = "Should I call ${cmd.target}?"
                 latencyMs = System.currentTimeMillis() - startedAtMs
-                voiceManager.speak(replyText, selectedLanguage)
+                speakReply("Should I call ${cmd.target}?", selectedLanguage)
                 return
             }
             is LocalPhoneCommand.PrepareSms -> {
@@ -331,9 +505,8 @@ class MainActivity : ComponentActivity() {
                 pendingCallTarget = null
                 pendingConfirmationText = "Confirm opening message for '${cmd.target}'?"
                 uiState = AssistantUiState.APPROVAL
-                replyText = "Should I open a message to ${cmd.target}?"
                 latencyMs = System.currentTimeMillis() - startedAtMs
-                voiceManager.speak(replyText, selectedLanguage)
+                speakReply("Should I open a message to ${cmd.target}?", selectedLanguage)
                 return
             }
             is LocalPhoneCommand.CaptureCameraQuestion -> {
@@ -343,15 +516,12 @@ class MainActivity : ComponentActivity() {
             null -> Unit
         }
 
-        // Route to ultra-fast on-device LocalVasanBrain (SQLite memory + math + tasks + instant lookup)
         uiState = AssistantUiState.THINKING
         lifecycleScope.launch {
             val res = localBrain.respond(spoken, selectedLanguage)
             latencyMs = System.currentTimeMillis() - startedAtMs
-            replyText = res.reply
             refreshDrawerData()
-            uiState = AssistantUiState.SPEAKING
-            voiceManager.speak(res.reply, res.language)
+            speakReply(res.reply, res.language)
         }
     }
 
@@ -360,10 +530,17 @@ class MainActivity : ComponentActivity() {
         memoryDb.addMessage("assistant", responseText, selectedLanguage)
         memoryDb.logAction("mobile_command", "ok", responseText)
         latencyMs = System.currentTimeMillis() - startedAtMs
-        replyText = responseText
         refreshDrawerData()
-        uiState = AssistantUiState.SPEAKING
-        voiceManager.speak(responseText, selectedLanguage)
+        speakReply(responseText, selectedLanguage)
+    }
+
+    private fun speakReply(text: String, lang: String) {
+        if (voiceManager.isMediaVolumeZero()) {
+            replyText = "$text (Note: phone media volume is at 0)"
+        } else {
+            replyText = text
+        }
+        voiceManager.speak(text, lang)
     }
 
     private fun resolvePendingConfirmation(confirmed: Boolean) {
@@ -381,9 +558,8 @@ class MainActivity : ComponentActivity() {
             else -> "Done."
         }
         memoryDb.logAction("confirmation", if (confirmed) "approved" else "rejected", msg)
-        replyText = msg
         uiState = AssistantUiState.IDLE
-        voiceManager.speak(msg, selectedLanguage)
+        speakReply(msg, selectedLanguage)
     }
 
     private fun handleCameraBitmap(bitmap: Bitmap) {
@@ -400,16 +576,16 @@ class MainActivity : ComponentActivity() {
             }
             memoryDb.addMessage("user", "[Camera Scan]", selectedLanguage)
             memoryDb.addMessage("assistant", msg, selectedLanguage)
-            replyText = msg
             refreshDrawerData()
-            uiState = AssistantUiState.SPEAKING
-            voiceManager.speak(msg, selectedLanguage)
+            speakReply(msg, selectedLanguage)
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         wakeModeEnabled = false
+        wakeJob?.cancel()
+        voiceVerifier.release()
         voiceManager.release()
     }
 }

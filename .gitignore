@@ -16,4 +16,6 @@ android/NOVAAndroid/build/
 android/NOVAAndroid/app/build/
 android/NOVAAndroid/local.properties
 android/NOVAAndroid/.idea/
+android/NOVAAndroid/app/libs/*.aar
+android/NOVAAndroid/app/src/main/assets/speaker_model.onnx
 *.apk
