@@ -1,11 +1,14 @@
 package com.novajarvis.app
 
 import android.Manifest
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -49,7 +52,23 @@ class MainActivity : ComponentActivity() {
     private var savedFacts by mutableStateOf<Map<String, String>>(emptyMap())
 
     private var wakeJob: Job? = null
+    private var wakeRestartJob: Job? = null
     private var pendingMicAfterPermission: (() -> Unit)? = null
+
+    private val speechIntentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = matches?.firstOrNull().orEmpty().trim()
+            if (spoken.isNotEmpty()) {
+                handleCommandTranscript(spoken)
+                return@registerForActivityResult
+            }
+        }
+        uiState = AssistantUiState.IDLE
+        heardText = "No speech captured."
+    }
 
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -104,12 +123,26 @@ class MainActivity : ComponentActivity() {
             onRmsLevel = { lvl -> audioLevel = lvl },
             onPartialResult = { partial -> heardText = partial },
             onResult = { spoken -> handleCommandTranscript(spoken) },
-            onError = { err ->
+            onError = { err, transient ->
                 if (wakeModeEnabled && pendingConfirmationText == null) {
-                    startWakeGateLoop()
+                    heardText = if (transient) "Listening for 'Hey Vasan'..." else err
+                    wakeRestartJob?.cancel()
+                    wakeRestartJob = lifecycleScope.launch {
+                        delay(if (transient) 350L else 1200L)
+                        if (wakeModeEnabled) startWakeGateLoop()
+                    }
                 } else {
+                    uiState = if (transient) AssistantUiState.IDLE else AssistantUiState.ERROR
+                    heardText = err
+                    if (!transient) replyText = err
+                }
+            },
+            onNeedIntentFallback = { intent ->
+                try {
+                    speechIntentLauncher.launch(intent)
+                } catch (_: Exception) {
                     uiState = AssistantUiState.ERROR
-                    replyText = err
+                    replyText = "No Google speech recognizer app found on phone. Type a command or install Google app."
                 }
             },
             onSpeakingChanged = { speaking ->
@@ -121,7 +154,11 @@ class MainActivity : ComponentActivity() {
                     if (pendingConfirmationText == null) {
                         uiState = AssistantUiState.IDLE
                         if (wakeModeEnabled) {
-                            startWakeGateLoop()
+                            wakeRestartJob?.cancel()
+                            wakeRestartJob = lifecycleScope.launch {
+                                delay(250L)
+                                if (wakeModeEnabled) startWakeGateLoop()
+                            }
                         }
                     }
                 }
@@ -175,6 +212,7 @@ class MainActivity : ComponentActivity() {
                         ensureMicPermission { startWakeGateLoop() }
                     } else {
                         wakeJob?.cancel()
+                        wakeRestartJob?.cancel()
                         voiceVerifier.cancelCapture()
                         voiceManager.stopListening()
                         uiState = AssistantUiState.IDLE
@@ -217,6 +255,7 @@ class MainActivity : ComponentActivity() {
                     refreshDrawerData()
                 },
                 onConfirmAction = { confirmed -> resolvePendingConfirmation(confirmed) },
+                onSubmitTextCommand = { cmd -> handleCommandTranscript(cmd) },
             )
         }
     }
@@ -245,6 +284,7 @@ class MainActivity : ComponentActivity() {
     private fun stopAllAudio() {
         wakeModeEnabled = false
         wakeJob?.cancel()
+        wakeRestartJob?.cancel()
         voiceVerifier.cancelCapture()
         voiceManager.stopListening()
         voiceManager.stopSpeaking()
@@ -326,10 +366,11 @@ class MainActivity : ComponentActivity() {
 
     private fun verifyThenListen() {
         wakeJob?.cancel()
+        wakeRestartJob?.cancel()
         voiceManager.stopListening()
         wakeJob = lifecycleScope.launch {
             uiState = AssistantUiState.LISTENING
-            heardText = "Verifying your voice — say 'Hey Vasan'..."
+            heardText = "Step 1: Speak 'Hey Vasan' to unlock..."
             val pcm = voiceVerifier.captureSpeechBurst(
                 onLevel = { lvl -> audioLevel = lvl },
                 waitTimeoutMs = 10000L,
@@ -337,7 +378,7 @@ class MainActivity : ComponentActivity() {
             )
             if (pcm == null) {
                 uiState = AssistantUiState.IDLE
-                heardText = "Didn't hear anyone."
+                heardText = "Didn't hear anyone. Speak closer to mic."
                 return@launch
             }
             uiState = AssistantUiState.THINKING
@@ -349,14 +390,15 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             playReadyChime()
-            delay(160)
-            heardText = "${check.message} Listening for your command..."
+            delay(180)
+            heardText = "Unlocked (${(check.similarity * 100).toInt()}%)! Step 2: Say your command now..."
             startCommandSpeechRecognizer()
         }
     }
 
     private fun startWakeGateLoop() {
         wakeJob?.cancel()
+        wakeRestartJob?.cancel()
         wakeJob = lifecycleScope.launch {
             while (wakeModeEnabled) {
                 if (voiceLockEnabled) {
@@ -378,8 +420,8 @@ class MainActivity : ComponentActivity() {
                         continue
                     }
                     playReadyChime()
-                    delay(160)
-                    heardText = "${check.message} Say your command..."
+                    delay(180)
+                    heardText = "Unlocked (${(check.similarity * 100).toInt()}%)! Say your command..."
                     startCommandSpeechRecognizer()
                     break
                 } else {
@@ -392,7 +434,11 @@ class MainActivity : ComponentActivity() {
 
     private fun startCommandSpeechRecognizer() {
         uiState = AssistantUiState.LISTENING
-        voiceManager.startListening(selectedLanguage)
+        voiceManager.startListening(
+            languageCode = selectedLanguage,
+            fastMode = wakeModeEnabled && !voiceLockEnabled,
+            allowIntentFallback = !wakeModeEnabled,
+        )
     }
 
     private fun launchCameraForVision() {

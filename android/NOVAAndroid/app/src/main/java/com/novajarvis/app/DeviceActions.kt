@@ -15,6 +15,7 @@ import android.os.StatFs
 import android.os.SystemClock
 import android.provider.AlarmClock
 import android.provider.ContactsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
@@ -61,8 +62,19 @@ object PhoneCommandParser {
         "instagram" to "https://www.instagram.com",
     )
 
+    private val fillerPrefixRegex = Regex(
+        """^(?:please|can you|could you|would you|will you|kindly)\s+""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val appWordSuffixRegex = Regex("""\s+(?:app|application)$""", RegexOption.IGNORE_CASE)
+
     fun parse(input: String): LocalPhoneCommand? {
-        val text = input.trim()
+        var text = input.trim()
+        while (true) {
+            val next = fillerPrefixRegex.replaceFirst(text, "").trim()
+            if (next == text) break
+            text = next
+        }
         val low = text.lowercase().trimEnd('.', '?', '!')
 
         if ("flashlight" in low || "torch" in low || "flash light" in low) {
@@ -92,7 +104,7 @@ object PhoneCommandParser {
         if ("sound settings" in low) {
             return LocalPhoneCommand.OpenSettings("sound")
         }
-        if ("settings" in low && ("open" in low || "phone" in low)) {
+        if ("settings" in low && ("open" in low || "phone" in low || low == "settings")) {
             return LocalPhoneCommand.OpenSettings("main")
         }
 
@@ -110,10 +122,9 @@ object PhoneCommandParser {
                 return LocalPhoneCommand.MediaControl("previous")
         }
 
-        if ("camera" in low && ("what" in low || "look" in low || "see" in low || "scan" in low || "read" in low || "open" in low)) {
-            return LocalPhoneCommand.CaptureCameraQuestion
-        }
-        if (low.startsWith("read this") || low.startsWith("scan this") || low == "scan text") {
+        if (("camera" in low && ("what" in low || "look" in low || "see" in low || "scan" in low || "read" in low)) ||
+            low.startsWith("read this") || low.startsWith("scan this") || low == "scan text" || low == "camera scan"
+        ) {
             return LocalPhoneCommand.CaptureCameraQuestion
         }
 
@@ -180,22 +191,22 @@ object PhoneCommandParser {
             }
         }
 
-        if (low.startsWith("open phone app ") || low.startsWith("launch app ") || low.startsWith("open app ")) {
-            val query = text.substringAfter("app ").trim()
-            if (query.isNotEmpty()) return LocalPhoneCommand.OpenAndroidApp(query)
-        }
+        for (prefix in listOf("open phone app ", "launch app ", "open app ", "open ", "launch ", "start ", "go to ")) {
+            if (low.startsWith(prefix)) {
+                var target = text.substring(prefix.length).trim().trimEnd('.', '!', '?')
+                if (target.lowercase().startsWith("the ")) target = target.substring(4).trim()
+                target = appWordSuffixRegex.replace(target, "").trim()
+                if (target.isEmpty()) continue
 
-        if (low.startsWith("open ")) {
-            val target = text.substring(5).trim()
-            val mapped = knownSites[target.lowercase()]
-            if (mapped != null && target.lowercase() !in setOf("youtube", "instagram", "gmail")) {
-                return LocalPhoneCommand.OpenWebsite(mapped)
-            }
-            if ("." in target && " " !in target) {
-                val url = if (target.startsWith("http")) target else "https://$target"
-                return LocalPhoneCommand.OpenWebsite(url)
-            }
-            if (target.isNotEmpty()) {
+                val key = target.lowercase().replace(" ", "")
+                val mapped = knownSites[key]
+                if (mapped != null && key !in setOf("youtube", "instagram", "gmail")) {
+                    return LocalPhoneCommand.OpenWebsite(mapped)
+                }
+                if ("." in target && " " !in target) {
+                    val url = if (target.startsWith("http")) target else "https://$target"
+                    return LocalPhoneCommand.OpenWebsite(url)
+                }
                 return LocalPhoneCommand.OpenAndroidApp(target)
             }
         }
@@ -205,6 +216,35 @@ object PhoneCommandParser {
 }
 
 class DeviceActions(private val context: Context) {
+
+    private val commonPackages = mapOf(
+        "whatsapp" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+        "youtube" to listOf("com.google.android.youtube"),
+        "chrome" to listOf("com.android.chrome"),
+        "instagram" to listOf("com.instagram.android"),
+        "gmail" to listOf("com.google.android.gm"),
+        "maps" to listOf("com.google.android.apps.maps"),
+        "googlemaps" to listOf("com.google.android.apps.maps"),
+        "spotify" to listOf("com.spotify.music"),
+        "telegram" to listOf("org.telegram.messenger"),
+        "snapchat" to listOf("com.snapchat.android"),
+        "facebook" to listOf("com.facebook.katana"),
+        "phone" to listOf("com.google.android.dialer", "com.android.dialer"),
+        "dialer" to listOf("com.google.android.dialer", "com.android.dialer"),
+        "messages" to listOf("com.google.android.apps.messaging", "com.android.messaging"),
+        "clock" to listOf("com.google.android.deskclock", "com.android.deskclock"),
+        "calculator" to listOf("com.google.android.calculator", "com.android.calculator2"),
+        "calendar" to listOf("com.google.android.calendar"),
+        "contacts" to listOf("com.google.android.contacts", "com.android.contacts"),
+        "photos" to listOf("com.google.android.apps.photos"),
+        "gallery" to listOf("com.google.android.apps.photos", "com.motorola.gallery"),
+        "playstore" to listOf("com.android.vending"),
+        "settings" to listOf("com.android.settings"),
+        "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
+        "camera" to listOf("com.motorola.camera3", "com.motorola.camera2", "com.android.camera2", "com.google.android.GoogleCamera"),
+    )
+
+    private fun compactNorm(s: String): String = s.lowercase().replace(Regex("[^a-z0-9]"), "")
 
     fun setFlashlight(enable: Boolean): Pair<Boolean, String> {
         return try {
@@ -224,21 +264,54 @@ class DeviceActions(private val context: Context) {
     fun openInstalledApp(appQuery: String): Pair<Boolean, String> {
         return try {
             val pm = context.packageManager
-            val needle = appQuery.trim().lowercase()
+            val rawNeedle = appQuery.trim().lowercase()
+            val compactNeedle = compactNorm(rawNeedle)
+            if (compactNeedle.isEmpty()) return false to "Please name the app to open."
+
+            // 1. Check launcher activities on device
             val launchIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
             val activities = pm.queryIntentActivities(launchIntent, 0)
-            val match = activities.firstOrNull { info ->
-                val label = info.loadLabel(pm).toString().lowercase()
-                label == needle || label.contains(needle)
-            } ?: return false to "I couldn't find an app named '$appQuery' on your phone."
+            val match = activities.firstOrNull { compactNorm(it.loadLabel(pm).toString()) == compactNeedle }
+                ?: activities.firstOrNull { it.loadLabel(pm).toString().lowercase().startsWith(rawNeedle) }
+                ?: activities.firstOrNull { compactNorm(it.loadLabel(pm).toString()).startsWith(compactNeedle) }
+                ?: activities.firstOrNull { it.loadLabel(pm).toString().lowercase().contains(rawNeedle) }
+                ?: activities.firstOrNull { compactNorm(it.loadLabel(pm).toString()).contains(compactNeedle) }
 
-            val pkg = match.activityInfo.packageName
-            val intent = pm.getLaunchIntentForPackage(pkg)?.apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            } ?: return false to "'$appQuery' cannot be launched."
+            if (match != null) {
+                val pkg = match.activityInfo.packageName
+                val intent = pm.getLaunchIntentForPackage(pkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                } ?: Intent(Intent.ACTION_MAIN).apply {
+                    addCategory(Intent.CATEGORY_LAUNCHER)
+                    setClassName(pkg, match.activityInfo.name)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                return true to "Opening ${match.loadLabel(pm)}."
+            }
 
-            context.startActivity(intent)
-            true to "Opening ${match.loadLabel(pm)}."
+            // 2. Fallback to well-known Android / Motorola package names
+            val candidatePkgs = commonPackages[compactNeedle].orEmpty()
+            for (pkg in candidatePkgs) {
+                val intent = pm.getLaunchIntentForPackage(pkg)?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (intent != null) {
+                    context.startActivity(intent)
+                    return true to "Opening $appQuery."
+                }
+            }
+
+            // 3. Dedicated Camera intent fallback
+            if (compactNeedle == "camera") {
+                val camIntent = Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(camIntent)
+                return true to "Opening Camera."
+            }
+
+            false to "I couldn't find an app named '$appQuery' on your phone."
         } catch (e: Exception) {
             false to "Failed to open '$appQuery': ${e.message}"
         }

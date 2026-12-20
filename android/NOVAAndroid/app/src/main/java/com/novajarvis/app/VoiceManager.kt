@@ -19,7 +19,8 @@ class VoiceManager(
     private val onRmsLevel: (Float) -> Unit,
     private val onPartialResult: (String) -> Unit,
     private val onResult: (String) -> Unit,
-    private val onError: (String) -> Unit,
+    private val onError: (String, Boolean) -> Unit,
+    private val onNeedIntentFallback: (Intent) -> Unit,
     private val onSpeakingChanged: (Boolean) -> Unit,
     private val onTtsStatus: (Boolean, String) -> Unit = { _, _ -> },
 ) : TextToSpeech.OnInitListener {
@@ -40,7 +41,7 @@ class VoiceManager(
                 return
             }
             ttsReady = false
-            mainHandler.post { onTtsStatus(false, "TTS engine unavailable (status=$status)") }
+            mainHandler.post { onTtsStatus(false, "TTS engine unavailable (status=$status). Check Settings > Text-to-speech.") }
             return
         }
 
@@ -51,7 +52,7 @@ class VoiceManager(
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build()
         )
-        tts?.setSpeechRate(1.08f)
+        tts?.setSpeechRate(1.06f)
         tts?.setPitch(1.0f)
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
@@ -83,93 +84,163 @@ class VoiceManager(
 
     fun isRecognitionAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
-    fun startListening(languageCode: String) {
+    fun buildRecognizeIntent(languageCode: String, fastMode: Boolean): Intent {
+        val localeTag = when (languageCode) {
+            "ta" -> "ta-IN"
+            "en" -> "en-IN"
+            else -> Locale.getDefault().toLanguageTag().ifBlank { "en-US" }
+        }
+        return Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (fastMode) 900L else 1400L,
+            )
+            putExtra(
+                RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                if (fastMode) 750L else 1100L,
+            )
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
+        }
+    }
+
+    private fun describeError(code: Int): Pair<String, Boolean> = when (code) {
+        SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch any words. Try speaking a bit closer." to true
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech heard before timeout." to true
+        SpeechRecognizer.ERROR_AUDIO -> "Microphone audio error." to false
+        SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
+            "Speech recognition needs internet or an offline voice pack in Google settings." to false
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+            "Microphone permission denied." to false
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
+            "Speech recognizer was busy; retrying..." to true
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+            "Selected speech language isn't downloaded on phone." to false
+        SpeechRecognizer.ERROR_CLIENT ->
+            "Inline speech service unavailable — opening system voice prompt." to false
+        else -> "Speech recognition error ($code)." to false
+    }
+
+    fun startListening(languageCode: String, fastMode: Boolean = false, allowIntentFallback: Boolean = true) {
+        val intent = buildRecognizeIntent(languageCode, fastMode)
         if (!isRecognitionAvailable()) {
-            mainHandler.post { onError("Android speech recognition is unavailable on this device.") }
+            if (allowIntentFallback) {
+                mainHandler.post { onNeedIntentFallback(intent) }
+            } else {
+                mainHandler.post { onError("Android speech service not available.", false) }
+            }
             return
         }
-        stopListening()
-        val sr = SpeechRecognizer.createSpeechRecognizer(context)
-        recognizer = sr
-        var dispatched = false
 
-        sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {
-                val normalized = ((rmsdB + 2f) / 11f).coerceIn(0f, 1f)
-                mainHandler.post { onRmsLevel(normalized) }
+        mainHandler.post {
+            stopListeningInternal()
+            val sr = try {
+                SpeechRecognizer.createSpeechRecognizer(context)
+            } catch (_: Exception) {
+                if (allowIntentFallback) onNeedIntentFallback(intent)
+                else onError("Could not start speech recognizer.", false)
+                return@post
             }
+            recognizer = sr
+            var dispatched = false
+            var latestPartial = ""
 
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                mainHandler.post { onRmsLevel(0f) }
-            }
+            sr.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onBeginningOfSpeech() {}
+                override fun onRmsChanged(rmsdB: Float) {
+                    val normalized = ((rmsdB + 2f) / 11f).coerceIn(0f, 1f)
+                    onRmsLevel(normalized)
+                }
 
-            override fun onError(error: Int) {
-                mainHandler.post {
+                override fun onBufferReceived(buffer: ByteArray?) {}
+                override fun onEndOfSpeech() {
                     onRmsLevel(0f)
-                    stopListening()
-                    if (!dispatched) {
-                        onError("Speech recognition error ($error)")
+                }
+
+                override fun onError(error: Int) {
+                    onRmsLevel(0f)
+                    stopListeningInternal()
+                    if (dispatched) return
+
+                    // If Google STT captured partial words right before timeout/no-match, use them!
+                    if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
+                        latestPartial.isNotBlank()
+                    ) {
+                        dispatched = true
+                        onResult(latestPartial)
+                        return
+                    }
+
+                    // If inline SpeechRecognizer service fails at client/language level, trigger system sheet
+                    if (allowIntentFallback && error == SpeechRecognizer.ERROR_CLIENT) {
+                        dispatched = true
+                        onNeedIntentFallback(intent)
+                        return
+                    }
+
+                    val (msg, transient) = describeError(error)
+                    onError(msg, transient)
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                        ?.firstOrNull()
+                        .orEmpty()
+                        .trim()
+                    if (partial.isNotEmpty()) {
+                        latestPartial = partial
+                        onPartialResult(partial)
                     }
                 }
-            }
 
-            override fun onPartialResults(partialResults: Bundle?) {
-                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    .orEmpty()
-                    .trim()
-                if (partial.isNotEmpty()) {
-                    mainHandler.post { onPartialResult(partial) }
-                }
-            }
-
-            override fun onResults(results: Bundle?) {
-                mainHandler.post {
+                override fun onResults(results: Bundle?) {
                     onRmsLevel(0f)
-                    // Always release SpeechRecognizer before TTS speaks so Android audio routing frees up!
-                    stopListening()
-                    if (dispatched) return@post
+                    stopListeningInternal()
+                    if (dispatched) return
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val best = matches?.firstOrNull().orEmpty().trim()
+                    val best = matches?.firstOrNull().orEmpty().trim().ifEmpty { latestPartial }
                     if (best.isNotEmpty()) {
                         dispatched = true
                         onResult(best)
                     } else {
-                        onError("Didn't catch that.")
+                        onError("Didn't catch any words.", true)
                     }
                 }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            try {
+                sr.startListening(intent)
+            } catch (_: Exception) {
+                stopListeningInternal()
+                if (allowIntentFallback) onNeedIntentFallback(intent)
+                else onError("Speech recognition could not start.", false)
             }
-
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-
-        val localeTag = when (languageCode) {
-            "ta" -> "ta-IN"
-            "en" -> "en-IN"
-            else -> Locale.getDefault().toLanguageTag()
         }
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 550L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 450L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 250L)
-        }
-        sr.startListening(intent)
     }
 
-    fun stopListening() {
+    private fun stopListeningInternal() {
         try {
             recognizer?.cancel()
             recognizer?.destroy()
         } catch (_: Exception) {
         }
         recognizer = null
-        mainHandler.post { onRmsLevel(0f) }
+        onRmsLevel(0f)
+    }
+
+    fun stopListening() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            stopListeningInternal()
+        } else {
+            mainHandler.post { stopListeningInternal() }
+        }
     }
 
     private fun selectSupportedLocale(languageCode: String): Locale {
@@ -198,7 +269,6 @@ class VoiceManager(
             mainHandler.post { onSpeakingChanged(false) }
             return
         }
-        // Ensure mic/SpeechRecognizer is released before speaking
         stopListening()
 
         if (!ttsReady) {
@@ -207,7 +277,6 @@ class VoiceManager(
             return
         }
 
-        // Small delay after mic release so Motorola audio HAL switches back to media speaker cleanly
         mainHandler.postDelayed({
             val engine = tts ?: return@postDelayed
             engine.language = selectSupportedLocale(languageCode)

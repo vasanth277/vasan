@@ -24,7 +24,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.FlashlightOn
@@ -33,6 +36,9 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -377,10 +383,12 @@ fun VasanHudScreen(
     onClearHistory: () -> Unit,
     onCompleteTask: (Long) -> Unit,
     onConfirmAction: (Boolean) -> Unit,
+    onSubmitTextCommand: (String) -> Unit,
 ) {
     var showHistory by remember { mutableStateOf(false) }
     var showMemoryTasks by remember { mutableStateOf(false) }
     var showVoiceLockDialog by remember { mutableStateOf(false) }
+    var quickInput by remember { mutableStateOf("") }
 
     Box(
         modifier = Modifier
@@ -539,7 +547,58 @@ fun VasanHudScreen(
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = quickInput,
+                    onValueChange = { quickInput = it },
+                    placeholder = {
+                        Text("Type command (e.g. open whatsapp)...", color = Color(0x99C4B5FD), fontSize = 13.sp)
+                    },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            val cmd = quickInput.trim()
+                            if (cmd.isNotEmpty()) {
+                                quickInput = ""
+                                onSubmitTextCommand(cmd)
+                            }
+                        }
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color(0xFFFAF5FF),
+                        unfocusedTextColor = Color(0xFFFAF5FF),
+                        focusedBorderColor = LavenderMain,
+                        unfocusedBorderColor = Color(0x66C084FC),
+                        focusedContainerColor = Color(0x9912082B),
+                        unfocusedContainerColor = Color(0x9912082B),
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = {
+                        val cmd = quickInput.trim()
+                        if (cmd.isNotEmpty()) {
+                            quickInput = ""
+                            onSubmitTextCommand(cmd)
+                        }
+                    },
+                    modifier = Modifier
+                        .size(46.dp)
+                        .background(Color(0xFF7C3AED), RoundedCornerShape(12.dp)),
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White)
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
 
             // Language + Fast Wake "HEY VASAN" Chips
             Row(

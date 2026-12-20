@@ -23,6 +23,9 @@ class CommandRouterTest {
 
         assertEquals(LocalPhoneCommand.PreparePhoneCall("Mom"), PhoneCommandParser.parse("Call Mom"))
         assertEquals(LocalPhoneCommand.OpenAndroidApp("WhatsApp"), PhoneCommandParser.parse("Open WhatsApp"))
+        assertEquals(LocalPhoneCommand.OpenAndroidApp("WhatsApp"), PhoneCommandParser.parse("Can you please open the WhatsApp app"))
+        assertEquals(LocalPhoneCommand.OpenAndroidApp("Camera"), PhoneCommandParser.parse("Launch Camera"))
+        assertEquals(LocalPhoneCommand.CaptureCameraQuestion, PhoneCommandParser.parse("Scan text"))
         assertEquals(LocalPhoneCommand.PhoneBattery, PhoneCommandParser.parse("Phone battery"))
         assertEquals(LocalPhoneCommand.VolumeControl("up"), PhoneCommandParser.parse("Volume up"))
         assertEquals(LocalPhoneCommand.NavigateMaps("Chennai"), PhoneCommandParser.parse("Navigate to Chennai"))

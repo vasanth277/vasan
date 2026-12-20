@@ -70,7 +70,7 @@ class VoicePrintVerifier(private val context: Context) {
     @Volatile
     private var cancelled = false
 
-    val threshold: Float = 0.56f
+    val threshold: Float = 0.44f
 
     init {
         loadSavedVoiceprint()
@@ -160,13 +160,23 @@ class VoicePrintVerifier(private val context: Context) {
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(3200)
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+        var recorder = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
             minBuf * 2,
         )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            recorder = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2,
+            )
+        }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             return@withContext null
@@ -179,8 +189,9 @@ class VoicePrintVerifier(private val context: Context) {
 
         var speechStarted = false
         var speechStartMs = 0L
+        var lastVoiceMs = 0L
         val startWaitMs = System.currentTimeMillis()
-        val energyThreshold = 0.022f
+        val energyThreshold = 0.008f
 
         try {
             recorder.startRecording()
@@ -195,7 +206,7 @@ class VoicePrintVerifier(private val context: Context) {
                     v
                 }
                 val rms = sqrt(sumSq / read).toFloat()
-                onLevel((rms * 10f).coerceIn(0f, 1f))
+                onLevel((rms * 18f).coerceIn(0f, 1f))
 
                 val now = System.currentTimeMillis()
                 if (!speechStarted) {
@@ -204,6 +215,7 @@ class VoicePrintVerifier(private val context: Context) {
                     if (rms >= energyThreshold) {
                         speechStarted = true
                         speechStartMs = now
+                        lastVoiceMs = now
                         preRoll.forEach { buf -> buf.forEach { collected.add(it) } }
                         preRoll.clear()
                     } else if ((now - startWaitMs) >= waitTimeoutMs) {
@@ -211,7 +223,12 @@ class VoicePrintVerifier(private val context: Context) {
                     }
                 } else {
                     floats.forEach { collected.add(it) }
-                    if ((now - speechStartMs) >= speechDurationMs) {
+                    if (rms >= energyThreshold * 0.8f) {
+                        lastVoiceMs = now
+                    }
+                    val elapsed = now - speechStartMs
+                    val quietFor = now - lastVoiceMs
+                    if (elapsed >= speechDurationMs || (elapsed >= 600L && quietFor >= 450L)) {
                         break
                     }
                 }
@@ -228,7 +245,7 @@ class VoicePrintVerifier(private val context: Context) {
             recorder.release()
         }
 
-        if (cancelled || collected.size < sampleRate / 2) return@withContext null
+        if (cancelled || collected.size < sampleRate / 3) return@withContext null
         collected.toFloatArray()
     }
 
