@@ -19,11 +19,11 @@ data class LocalBrainReply(
 
 object WakeWordParser {
     private val wakeRegex = Regex(
-        """^(?:hey|hi|hay|ok|hello)?\s*(?:vasan|vasanth|vasam|வசன்|வாசன்)[\s,.:;-]*""",
+        """^(?:hey|hi|hay|ok|hello|a)?\s*(?:vasan|vasanth|vasam|vasant|vason|mason|bason|fason|வசன்|வாசன்)[\s,.:;-]*""",
         RegexOption.IGNORE_CASE,
     )
     private val wakeContainsRegex = Regex(
-        """\b(?:hey|hi|hay|ok)?\s*(?:vasan|vasanth|vasam)\b|வசன்""",
+        """\b(?:hey|hi|hay|ok|a)?\s*(?:vasan|vasanth|vasam|vasant|vason)\b|\b(?:hey|hi|hay|ok)\s+(?:mason|bason|fason)\b|வசன்|வாசன்""",
         RegexOption.IGNORE_CASE,
     )
 

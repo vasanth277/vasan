@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var deviceActions: DeviceActions
     private lateinit var voiceManager: VoiceManager
     private lateinit var voiceVerifier: VoicePrintVerifier
+    private lateinit var offlineAsr: OfflineAsrRecognizer
 
     private var uiState by mutableStateOf(AssistantUiState.IDLE)
     private var audioLevel by mutableFloatStateOf(0f)
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
 
     private var wakeJob: Job? = null
     private var wakeRestartJob: Job? = null
+    private var wakeAwaitingCommand = false
     private var pendingMicAfterPermission: (() -> Unit)? = null
 
     private val speechIntentLauncher = registerForActivityResult(
@@ -110,8 +112,14 @@ class MainActivity : ComponentActivity() {
         localBrain = LocalVasanBrain(memoryDb)
         deviceActions = DeviceActions(this)
         voiceVerifier = VoicePrintVerifier(this)
+        offlineAsr = OfflineAsrRecognizer(this)
         refreshVoiceLockState()
         refreshDrawerData()
+
+        lifecycleScope.launch {
+            voiceVerifier.warmup()
+            offlineAsr.warmup()
+        }
 
         micGranted = ContextCompat.checkSelfPermission(
             this,
@@ -191,10 +199,14 @@ class MainActivity : ComponentActivity() {
                 savedFacts = savedFacts,
                 onSpeakClick = {
                     ensureMicPermission {
-                        if (voiceLockEnabled) {
-                            verifyThenListen()
+                        if (selectedLanguage == "ta") {
+                            if (voiceLockEnabled) {
+                                verifyThenListen()
+                            } else {
+                                startCommandSpeechRecognizer()
+                            }
                         } else {
-                            startCommandSpeechRecognizer()
+                            captureAndRecognizeSinglePass()
                         }
                     }
                 },
@@ -211,6 +223,7 @@ class MainActivity : ComponentActivity() {
                     if (wakeModeEnabled) {
                         ensureMicPermission { startWakeGateLoop() }
                     } else {
+                        wakeAwaitingCommand = false
                         wakeJob?.cancel()
                         wakeRestartJob?.cancel()
                         voiceVerifier.cancelCapture()
@@ -283,6 +296,7 @@ class MainActivity : ComponentActivity() {
 
     private fun stopAllAudio() {
         wakeModeEnabled = false
+        wakeAwaitingCommand = false
         wakeJob?.cancel()
         wakeRestartJob?.cancel()
         voiceVerifier.cancelCapture()
@@ -364,17 +378,77 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun verifyThenListen() {
-        wakeJob?.cancel()
+    private fun captureAndRecognizeSinglePass() {
+        val prevWake = wakeJob
+        prevWake?.cancel()
         wakeRestartJob?.cancel()
+        wakeAwaitingCommand = false
+        voiceVerifier.cancelCapture()
+        voiceManager.stopListening()
+        voiceManager.stopSpeaking()
+
+        wakeJob = lifecycleScope.launch {
+            prevWake?.join()
+            uiState = AssistantUiState.LISTENING
+            heardText = if (voiceLockEnabled) {
+                "Listening (My Voice Only) — speak your command..."
+            } else {
+                "Listening — speak your command..."
+            }
+            val pcm = voiceVerifier.captureSpeechBurst(
+                onLevel = { lvl -> audioLevel = lvl },
+                waitTimeoutMs = 9500L,
+                speechDurationMs = 6000L,
+                silenceStopMs = 650L,
+                minSpeechMs = 400L,
+            )
+            if (pcm == null) {
+                uiState = AssistantUiState.IDLE
+                heardText = "No speech detected — tap Mic and speak closer."
+                return@launch
+            }
+            uiState = AssistantUiState.THINKING
+            val tStart = System.currentTimeMillis()
+            if (voiceLockEnabled) {
+                val check = voiceVerifier.verifySamples(pcm)
+                if (!check.accepted) {
+                    uiState = AssistantUiState.ERROR
+                    heardText = "Unauthorized voice"
+                    replyText = check.message
+                    return@launch
+                }
+            }
+            val spoken = try {
+                offlineAsr.transcribe(pcm)
+            } catch (_: Exception) {
+                ""
+            }
+            if (spoken.isBlank()) {
+                uiState = AssistantUiState.IDLE
+                heardText = "Didn't catch clear words — tap Mic and speak clearly."
+                return@launch
+            }
+            heardText = spoken
+            val cleaned = WakeWordParser.stripWakePrefix(spoken).ifEmpty { spoken.trim() }
+            executeMobileCommandOrBrain(cleaned, tStart)
+        }
+    }
+
+    private fun verifyThenListen() {
+        val prevWake = wakeJob
+        prevWake?.cancel()
+        wakeRestartJob?.cancel()
+        voiceVerifier.cancelCapture()
         voiceManager.stopListening()
         wakeJob = lifecycleScope.launch {
+            prevWake?.join()
             uiState = AssistantUiState.LISTENING
             heardText = "Step 1: Speak 'Hey Vasan' to unlock..."
             val pcm = voiceVerifier.captureSpeechBurst(
                 onLevel = { lvl -> audioLevel = lvl },
                 waitTimeoutMs = 10000L,
-                speechDurationMs = 1550L,
+                speechDurationMs = 1800L,
+                silenceStopMs = 550L,
             )
             if (pcm == null) {
                 uiState = AssistantUiState.IDLE
@@ -397,36 +471,84 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startWakeGateLoop() {
-        wakeJob?.cancel()
+        val prevWake = wakeJob
+        prevWake?.cancel()
         wakeRestartJob?.cancel()
+        voiceVerifier.cancelCapture()
         wakeJob = lifecycleScope.launch {
+            prevWake?.join()
             while (wakeModeEnabled) {
-                if (voiceLockEnabled) {
-                    uiState = AssistantUiState.LISTENING
-                    heardText = "Waiting for YOUR voice ('Hey Vasan')..."
-                    val pcm = voiceVerifier.captureSpeechBurst(
-                        onLevel = { lvl -> audioLevel = lvl },
-                        waitTimeoutMs = 30000L,
-                        speechDurationMs = 1550L,
-                    )
-                    if (!wakeModeEnabled) break
-                    if (pcm == null) continue
+                if (selectedLanguage == "ta" && !voiceLockEnabled) {
+                    startCommandSpeechRecognizer()
+                    break
+                }
 
-                    uiState = AssistantUiState.THINKING
+                uiState = AssistantUiState.LISTENING
+                heardText = when {
+                    wakeAwaitingCommand -> "Listening for your command..."
+                    voiceLockEnabled -> "Waiting for YOUR voice ('Hey Vasan')..."
+                    else -> "Listening for 'Hey Vasan'..."
+                }
+                val pcm = voiceVerifier.captureSpeechBurst(
+                    onLevel = { lvl -> audioLevel = lvl },
+                    waitTimeoutMs = 30000L,
+                    speechDurationMs = 5500L,
+                    silenceStopMs = 620L,
+                    minSpeechMs = 400L,
+                )
+                if (!wakeModeEnabled) break
+                if (pcm == null) continue
+
+                uiState = AssistantUiState.THINKING
+                if (voiceLockEnabled) {
                     val check = voiceVerifier.verifySamples(pcm)
                     if (!check.accepted) {
                         heardText = "Ignored non-owner voice (${(check.similarity * 100).toInt()}%)"
                         delay(150)
                         continue
                     }
+                }
+
+                if (selectedLanguage == "ta") {
                     playReadyChime()
                     delay(180)
-                    heardText = "Unlocked (${(check.similarity * 100).toInt()}%)! Say your command..."
+                    heardText = "Unlocked! Speak in Tamil..."
                     startCommandSpeechRecognizer()
                     break
+                }
+
+                val tStart = System.currentTimeMillis()
+                val spoken = try {
+                    offlineAsr.transcribe(pcm)
+                } catch (_: Exception) {
+                    ""
+                }
+                if (!wakeModeEnabled) break
+                if (spoken.isBlank()) {
+                    delay(120)
+                    continue
+                }
+                heardText = spoken
+
+                if (wakeAwaitingCommand) {
+                    wakeAwaitingCommand = false
+                    val cleaned = WakeWordParser.stripWakePrefix(spoken).ifEmpty { spoken.trim() }
+                    executeMobileCommandOrBrain(cleaned, tStart)
+                    break
+                } else if (WakeWordParser.isWakePhrase(spoken)) {
+                    val inlineCmd = WakeWordParser.stripWakePrefix(spoken)
+                    if (inlineCmd.isNotEmpty()) {
+                        playReadyChime()
+                        executeMobileCommandOrBrain(inlineCmd, tStart)
+                        break
+                    } else {
+                        wakeAwaitingCommand = true
+                        playReadyChime()
+                        speakReply("Yeah, I'm listening!", selectedLanguage)
+                        break
+                    }
                 } else {
-                    startCommandSpeechRecognizer()
-                    break
+                    delay(120)
                 }
             }
         }
@@ -631,6 +753,8 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         wakeModeEnabled = false
         wakeJob?.cancel()
+        wakeRestartJob?.cancel()
+        offlineAsr.release()
         voiceVerifier.release()
         voiceManager.release()
     }

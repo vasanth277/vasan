@@ -32,6 +32,10 @@ fun ensureRemoteAsset(target: File, url: String) {
 
 val sherpaAarFile = file("libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar")
 val speakerModelFile = file("src/main/assets/speaker_model.onnx")
+val moonshineEncoderFile = file("src/main/assets/moonshine/encoder_model.ort")
+val moonshineMergedFile = file("src/main/assets/moonshine/decoder_model_merged.ort")
+val moonshineTokensFile = file("src/main/assets/moonshine/tokens.txt")
+
 ensureRemoteAsset(
     sherpaAarFile,
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
@@ -40,6 +44,25 @@ ensureRemoteAsset(
     speakerModelFile,
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_speakerverification_speakernet.onnx"
 )
+if (!moonshineEncoderFile.exists() || !moonshineMergedFile.exists() || !moonshineTokensFile.exists()) {
+    val tmpTar = file("${layout.buildDirectory.get().asFile}/tmp/moonshine.tar.bz2")
+    val tmpOut = file("${layout.buildDirectory.get().asFile}/tmp/moonshine_extract")
+    ensureRemoteAsset(
+        tmpTar,
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27.tar.bz2"
+    )
+    tmpOut.mkdirs()
+    val rc = ProcessBuilder("tar", "-xjf", tmpTar.absolutePath, "-C", tmpOut.absolutePath)
+        .inheritIO()
+        .start()
+        .waitFor()
+    if (rc != 0) throw GradleException("Failed to extract Moonshine ASR archive (exit=$rc)")
+    val unpacked = file("${tmpOut.absolutePath}/sherpa-onnx-moonshine-tiny-en-quantized-2026-02-27")
+    moonshineEncoderFile.parentFile.mkdirs()
+    Files.copy(File(unpacked, "encoder_model.ort").toPath(), moonshineEncoderFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    Files.copy(File(unpacked, "decoder_model_merged.ort").toPath(), moonshineMergedFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    Files.copy(File(unpacked, "tokens.txt").toPath(), moonshineTokensFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+}
 
 android {
     namespace = "com.novajarvis.app"

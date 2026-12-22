@@ -34,7 +34,9 @@ class CommandRouterTest {
     @Test
     fun detectsWakeWordAndMathLocally() {
         assertTrue(WakeWordParser.isWakePhrase("Hey Vasan, what time is it?"))
+        assertTrue(WakeWordParser.isWakePhrase("Hey Vason, open WhatsApp"))
         assertEquals("what time is it?", WakeWordParser.stripWakePrefix("Hey Vasan, what time is it?"))
+        assertEquals("open WhatsApp", WakeWordParser.stripWakePrefix("Hey Vason, open WhatsApp"))
         assertFalse(WakeWordParser.isWakePhrase("Good morning"))
 
         assertEquals("1200", MathEvaluator.tryEvaluate("What is 25 * 48"))

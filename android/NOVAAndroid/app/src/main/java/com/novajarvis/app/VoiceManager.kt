@@ -176,8 +176,8 @@ class VoiceManager(
                         return
                     }
 
-                    // If inline SpeechRecognizer service fails at client/language level, trigger system sheet
-                    if (allowIntentFallback && error == SpeechRecognizer.ERROR_CLIENT) {
+                    // If inline SpeechRecognizer service fails, open the system voice prompt
+                    if (allowIntentFallback && error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
                         dispatched = true
                         onNeedIntentFallback(intent)
                         return

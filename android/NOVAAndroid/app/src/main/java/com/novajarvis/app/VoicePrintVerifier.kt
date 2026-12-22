@@ -5,6 +5,8 @@ import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractor
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingExtractorConfig
 import com.k2fsa.sherpa.onnx.SpeakerEmbeddingManager
@@ -59,6 +61,7 @@ data class VoiceVerifyResult(
 
 class VoicePrintVerifier(private val context: Context) {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = context.getSharedPreferences("vasan_voiceprint", Context.MODE_PRIVATE)
     private var extractor: SpeakerEmbeddingExtractor? = null
     private var manager: SpeakerEmbeddingManager? = null
@@ -88,6 +91,13 @@ class VoicePrintVerifier(private val context: Context) {
         enrolledCentroid = null
         manager?.remove("owner")
         prefs.edit().remove("owner_embedding").putBoolean("voice_lock_enabled", false).apply()
+    }
+
+    suspend fun warmup() = withContext(Dispatchers.IO) {
+        try {
+            ensureExtractor()
+        } catch (_: Exception) {
+        }
     }
 
     private fun ensureExtractor(): SpeakerEmbeddingExtractor {
@@ -150,7 +160,9 @@ class VoicePrintVerifier(private val context: Context) {
     suspend fun captureSpeechBurst(
         onLevel: (Float) -> Unit,
         waitTimeoutMs: Long = 12000L,
-        speechDurationMs: Long = 1650L,
+        speechDurationMs: Long = 6000L,
+        silenceStopMs: Long = 680L,
+        minSpeechMs: Long = 450L,
     ): FloatArray? = withContext(Dispatchers.IO) {
         cancelled = false
         val sampleRate = 16000
@@ -191,7 +203,7 @@ class VoicePrintVerifier(private val context: Context) {
         var speechStartMs = 0L
         var lastVoiceMs = 0L
         val startWaitMs = System.currentTimeMillis()
-        val energyThreshold = 0.008f
+        val energyThreshold = 0.0065f
 
         try {
             recorder.startRecording()
@@ -206,7 +218,8 @@ class VoicePrintVerifier(private val context: Context) {
                     v
                 }
                 val rms = sqrt(sumSq / read).toFloat()
-                onLevel((rms * 18f).coerceIn(0f, 1f))
+                val scaled = (rms * 18f).coerceIn(0f, 1f)
+                mainHandler.post { onLevel(scaled) }
 
                 val now = System.currentTimeMillis()
                 if (!speechStarted) {
@@ -228,7 +241,7 @@ class VoicePrintVerifier(private val context: Context) {
                     }
                     val elapsed = now - speechStartMs
                     val quietFor = now - lastVoiceMs
-                    if (elapsed >= speechDurationMs || (elapsed >= 600L && quietFor >= 450L)) {
+                    if (elapsed >= speechDurationMs || (elapsed >= minSpeechMs && quietFor >= silenceStopMs)) {
                         break
                     }
                 }
@@ -236,7 +249,7 @@ class VoicePrintVerifier(private val context: Context) {
         } catch (_: Exception) {
             return@withContext null
         } finally {
-            onLevel(0f)
+            mainHandler.post { onLevel(0f) }
             activeRecorder = null
             try {
                 recorder.stop()
